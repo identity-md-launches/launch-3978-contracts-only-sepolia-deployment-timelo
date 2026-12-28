@@ -1,0 +1,10 @@
+{
+  "kind": "evm_contracts",
+  "contracts": [
+    {
+      "contract": "TimeLockMerkleDropH06",
+      "constructorArgs": []
+    }
+  ],
+  "notes": "TimeLockMerkleDropH06 (symbol TLMD06, totalSupply 0) is a standalone, non-token, non-pausable, non-upgradeable time-locked Merkle claim vault for Hour 06 of the cee.wtf Secret Santa (#simsanta) hourly drop. Zero constructor arguments; the constructor performs no timestamp checks or external calls. Immutable constants: DROP_HOUR = 6, UNLOCK_AT = 1798671600 (2026-12-30T23:00:00Z), EXPIRES_AT = 1798758000 (2026-12-31T23:00:00Z, 24-hour window), MERKLE_ROOT = 0x1f4833418ccffecb04d8b2f5f5dece51f13f848687350ad21388c673362c11bb. claim(index, leaf, proof) is open only while UNLOCK_AT <= block.timestamp < EXPIRES_AT, records each index once in a packed bitmap with claimant and claim time, and emits DropClaimed. The owner is the launch owner 0x293a101c65a367263141e0f354f1c6fcd190cef3, fixed as a constant in source; its only privilege is sweepAfterExpiry(to), which sends any optional native ETH balance once block.timestamp >= EXPIRES_AT (ReentrancyGuard protected). No token, fees, or protocol token; deployment sends no ETH."
+}

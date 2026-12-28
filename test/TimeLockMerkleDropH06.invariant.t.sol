@@ -3,6 +3,7 @@ pragma solidity 0.8.24;
 
 import {Test} from "forge-std/Test.sol";
 import {TimeLockMerkleDropH06} from "../src/TimeLockMerkleDropH06.sol";
+import {KnownTree} from "./utils/KnownTree.sol";
 
 contract RefusingRecipient {
     receive() external payable {
@@ -20,22 +21,25 @@ contract ForcedEth {
 /// @notice Drives the vault with several callers over a clock that only moves forward. Each call's result
 ///         is compared with the brief's rules; a difference is kept in `mismatches`, which an invariant
 ///         reads, because a revert inside a handler is not by itself a failure.
-contract VaultHandler is Test {
+contract VaultHandler is KnownTree {
     TimeLockMerkleDropH06 public immutable vault;
     address public constant OWNER = 0x293a101C65A367263141E0F354f1c6fCD190CEf3;
     uint256 public constant UNLOCK = 1_798_671_600;
     uint256 public constant EXPIRY = 1_798_758_000;
-    bytes32 public constant ROOT = 0x1f4833418ccffecb04d8b2f5f5dece51f13f848687350ad21388c673362c11bb;
+    bytes32 public immutable root;
     uint256 public constant START_BALANCE = 1_000 ether;
 
     struct Ghost {
         bool claimed;
         address claimant;
         uint256 at;
+        bytes32 leaf;
     }
 
-    uint256[12] private _indices =
-        [uint256(0), 1, 6, 254, 255, 256, 257, 127, 512, uint256(1) << 128, type(uint256).max - 1, type(uint256).max];
+    uint256[13] private _indices = [
+        uint256(0), 1, 6, 254, 255, 256, 257, 127, 512, uint256(1) << 128, type(uint256).max - 1, type(uint256).max, 128
+    ];
+    bytes32[][] private _proofs;
     mapping(uint256 index => Ghost ghost) public ghosts;
     mapping(address actor => uint256 amount) public donatedBy;
     address[4] public actors;
@@ -59,6 +63,11 @@ contract VaultHandler is Test {
 
     constructor(TimeLockMerkleDropH06 vault_) {
         vault = vault_;
+        bytes32[][] memory proofs;
+        (root, proofs) = _tree();
+        for (uint256 i; i < proofs.length; ++i) {
+            _proofs.push(proofs[i]);
+        }
         refusing = address(new RefusingRecipient());
         clock = UNLOCK - 3 hours;
         for (uint256 i; i < actors.length; ++i) {
@@ -104,16 +113,39 @@ contract VaultHandler is Test {
 
     // ---- claims
 
-    function claim(uint256 actorSeed, uint256 indexSeed) external {
-        _claim(actors[actorSeed % actors.length], _indices[indexSeed % _indices.length], ROOT, new bytes32[](0), true);
+    function claim(uint256 actorSeed, uint256 indexSeed, uint256 memberSeed) external {
+        uint256 member = memberSeed % LEAVES;
+        _claim(actors[actorSeed % actors.length], _index(indexSeed), _leaf(member), _proofs[member], true);
     }
 
-    function claimWithBadProof(uint256 actorSeed, uint256 indexSeed, bytes32 junk, bool rootLeaf) external {
-        bytes32 leaf = rootLeaf ? ROOT : junk;
-        bytes32[] memory proof = new bytes32[](rootLeaf ? 1 : 0);
-        if (rootLeaf) proof[0] = junk;
-        else if (leaf == ROOT) leaf = bytes32(0);
-        _claim(actors[actorSeed % actors.length], _indices[indexSeed % _indices.length], leaf, proof, false);
+    /// @dev Five kinds of refused proof: a made-up leaf alone, the public root alone, the root under a
+    ///      made-up sibling, a member with another member's proof, and a member with one bit changed.
+    function claimWithBadProof(uint256 actorSeed, uint256 indexSeed, uint256 memberSeed, uint256 kind, bytes32 junk)
+        external
+    {
+        uint256 member = memberSeed % LEAVES;
+        kind %= 5;
+        bytes32 leaf = _leaf(member);
+        bytes32[] memory proof;
+        if (kind == 0) {
+            leaf = junk;
+        } else if (kind == 1) {
+            leaf = root;
+        } else if (kind == 2) {
+            leaf = root;
+            proof = new bytes32[](1);
+            proof[0] = junk;
+        } else if (kind == 3) {
+            proof = _proofs[(member + 1) % LEAVES];
+        } else {
+            leaf ^= bytes32(uint256(1) << uint8(uint256(junk)));
+            proof = _proofs[member];
+        }
+        _claim(actors[actorSeed % actors.length], _index(indexSeed), leaf, proof, false);
+    }
+
+    function _index(uint256 seed) private view returns (uint256) {
+        return _indices[seed % _indices.length];
     }
 
     function _claim(address actor, uint256 index, bytes32 leaf, bytes32[] memory proof, bool provable) private {
@@ -138,7 +170,7 @@ contract VaultHandler is Test {
         _check(_sameResult(ok, data, expected), "claim result");
         // What the vault did, not what it should have done, is what the record invariant must see.
         if (ok && !ghost.claimed) {
-            ghosts[index] = Ghost(true, actor, clock);
+            ghosts[index] = Ghost(true, actor, clock, leaf);
             ++goodClaims;
         }
     }
@@ -166,11 +198,11 @@ contract VaultHandler is Test {
 
     function claimWithEth(uint256 actorSeed, uint256 indexSeed) external {
         address actor = actors[actorSeed % actors.length];
-        uint256 index = _indices[indexSeed % _indices.length];
+        uint256 index = _index(indexSeed);
         if (actor.balance == 0) return;
         vm.warp(clock);
         vm.prank(actor);
-        (bool ok,) = address(vault).call{value: 1}(abi.encodeCall(vault.claim, (index, ROOT, new bytes32[](0))));
+        (bool ok,) = address(vault).call{value: 1}(abi.encodeCall(vault.claim, (index, _leaf(0), _proofs[0])));
         _check(!ok, "claim took ETH");
     }
 
@@ -212,12 +244,14 @@ contract VaultHandler is Test {
 
 /// forge-config: default.invariant.runs = 256
 /// forge-config: default.invariant.depth = 128
-contract TimeLockMerkleDropH06InvariantTest is Test {
+contract TimeLockMerkleDropH06InvariantTest is KnownTree {
     TimeLockMerkleDropH06 private vault;
     VaultHandler private handler;
 
     function setUp() public {
-        vault = new TimeLockMerkleDropH06();
+        // No member of the production tree is known, so the vault carries the root of one that is.
+        (bytes32 root,) = _tree();
+        vault = _vaultWithRoot(root);
         handler = new VaultHandler(vault);
         bytes4[] memory selectors = new bytes4[](9);
         selectors[0] = handler.wait_.selector;
@@ -268,11 +302,11 @@ contract TimeLockMerkleDropH06InvariantTest is Test {
         uint256 claimed;
         for (uint256 i; i < handler.indexCount(); ++i) {
             uint256 index = handler.indexAt(i);
-            (bool expected, address expectedClaimant, uint256 at) = handler.ghosts(index);
+            (bool expected, address expectedClaimant, uint256 at, bytes32 expectedLeaf) = handler.ghosts(index);
             (address claimant, bytes32 leaf, uint64 claimedAt) = vault.claimRecord(index);
             assertEq(vault.isClaimed(index), expected);
             assertEq(claimant, expectedClaimant);
-            assertEq(leaf, expected ? handler.ROOT() : bytes32(0));
+            assertEq(leaf, expectedLeaf);
             assertEq(claimedAt, at);
             if (!expected) continue;
             ++claimed;
@@ -295,7 +329,7 @@ contract TimeLockMerkleDropH06InvariantTest is Test {
         assertEq(vault.totalSupply(), 0);
         assertEq(vault.symbol(), "TLMD06");
         assertEq(vault.owner(), handler.OWNER());
-        assertEq(vault.MERKLE_ROOT(), handler.ROOT());
+        assertEq(vault.MERKLE_ROOT(), handler.root());
         assertEq(vault.UNLOCK_AT(), handler.UNLOCK());
         assertEq(vault.EXPIRES_AT(), handler.EXPIRY());
     }
@@ -306,24 +340,25 @@ contract TimeLockMerkleDropH06InvariantTest is Test {
         handler.donate(0, 7 ether);
         handler.forceEth(1 ether);
         handler.waitForNextBoundary(); // UNLOCK - 1
-        handler.claim(0, 0);
+        handler.claim(0, 0, 0);
         assertEq(handler.earlyClaims(), 1);
         handler.waitForNextBoundary(); // UNLOCK
-        handler.claim(0, 0);
-        handler.claim(1, 0);
-        handler.claimWithBadProof(1, 1, bytes32(uint256(7)), false);
-        handler.claimWithBadProof(1, 1, bytes32(uint256(7)), true);
+        handler.claim(0, 0, 0);
+        handler.claim(1, 0, 1);
+        for (uint256 kind; kind < 5; ++kind) {
+            handler.claimWithBadProof(1, 1, kind, kind, bytes32(uint256(7)));
+        }
         handler.claimWithEth(1, 1);
         handler.waitForNextBoundary(); // EXPIRY - 1
-        handler.claim(2, 11);
+        handler.claim(2, 11, 5);
         handler.sweepAsOwner(0);
         assertEq(handler.goodClaims(), 2);
         assertEq(handler.duplicateClaims(), 1);
-        assertEq(handler.badProofs(), 2);
+        assertEq(handler.badProofs(), 5);
         assertEq(handler.goodSweeps(), 0);
         handler.waitForNextBoundary(); // EXPIRY
         assertEq(handler.clock(), handler.EXPIRY());
-        handler.claim(3, 3);
+        handler.claim(3, 3, 3);
         assertEq(handler.lateClaims(), 1);
         handler.sweepAsStranger(0, 0);
         for (uint256 i = 2; i < 5; ++i) {

@@ -4,6 +4,7 @@ pragma solidity 0.8.24;
 import {Vm} from "forge-std/Vm.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {TimeLockMerkleDropH06} from "../src/TimeLockMerkleDropH06.sol";
+import {KnownTree} from "./utils/KnownTree.sol";
 import {WalletGas} from "./utils/WalletGas.sol";
 
 /// @dev Uses storage on receipt, so it needs far more than a 2300-gas stipend.
@@ -67,14 +68,13 @@ contract Refunder {
 
 /// @notice Edges the first suite leaves open: real multi-leaf proofs, storage packing, malformed calls,
 ///         hostile sweep recipients and the gas a wallet sends.
-contract TimeLockMerkleDropH06AdversarialTest is WalletGas {
+contract TimeLockMerkleDropH06AdversarialTest is WalletGas, KnownTree {
     TimeLockMerkleDropH06 private vault;
 
     address private constant OWNER = 0x293a101C65A367263141E0F354f1c6fCD190CEf3;
     uint256 private constant UNLOCK = 1_798_671_600;
     uint256 private constant EXPIRY = 1_798_758_000;
     bytes32 private constant ROOT = 0x1f4833418ccffecb04d8b2f5f5dece51f13f848687350ad21388c673362c11bb;
-    uint256 private constant LEAVES = 6;
 
     function setUp() public {
         vault = new TimeLockMerkleDropH06();
@@ -93,57 +93,6 @@ contract TimeLockMerkleDropH06AdversarialTest is WalletGas {
     }
 
     // ------------------------------------------------------------------ real tree
-
-    function _leaf(uint256 i) private pure returns (bytes32) {
-        return keccak256(bytes.concat(keccak256(abi.encode("simsanta test leaf", i))));
-    }
-
-    function _pair(bytes32 a, bytes32 b) private pure returns (bytes32) {
-        return a < b ? keccak256(abi.encodePacked(a, b)) : keccak256(abi.encodePacked(b, a));
-    }
-
-    /// @dev Six leaves: 0..3 are three levels down, 4 and 5 two, so proofs differ in length.
-    function _tree() private pure returns (bytes32 root, bytes32[][] memory proofs) {
-        bytes32 n01 = _pair(_leaf(0), _leaf(1));
-        bytes32 n23 = _pair(_leaf(2), _leaf(3));
-        bytes32 n45 = _pair(_leaf(4), _leaf(5));
-        bytes32 n0123 = _pair(n01, n23);
-        root = _pair(n0123, n45);
-        proofs = new bytes32[][](LEAVES);
-        for (uint256 i; i < LEAVES; ++i) {
-            proofs[i] = new bytes32[](i < 4 ? 3 : 2);
-            proofs[i][0] = _leaf(i ^ 1);
-            if (i < 4) {
-                proofs[i][1] = i < 2 ? n23 : n01;
-                proofs[i][2] = n45;
-            } else {
-                proofs[i][1] = n0123;
-            }
-        }
-    }
-
-    /// @dev No member of the production tree was supplied, so no non-empty production proof exists here.
-    ///      This is the vault's own compiled runtime with only the 32-byte root constant exchanged for
-    ///      the root of a tree whose members are known; every other byte is what gets deployed.
-    function _vaultWithRoot(bytes32 root) private returns (TimeLockMerkleDropH06 patched) {
-        patched = new TimeLockMerkleDropH06();
-        bytes memory code = address(patched).code;
-        uint256 replaced;
-        for (uint256 i; i + 32 <= code.length; ++i) {
-            bytes32 word;
-            assembly ("memory-safe") {
-                word := mload(add(add(code, 32), i))
-            }
-            if (word != ROOT) continue;
-            assembly ("memory-safe") {
-                mstore(add(add(code, 32), i), root)
-            }
-            ++replaced;
-        }
-        assertGt(replaced, 0, "root constant not found in runtime");
-        vm.etch(address(patched), code);
-        assertEq(patched.MERKLE_ROOT(), root);
-    }
 
     function test_everyMemberOfARealTreeClaimsWithItsOwnProof() public {
         (bytes32 root, bytes32[][] memory proofs) = _tree();
@@ -244,10 +193,13 @@ contract TimeLockMerkleDropH06AdversarialTest is WalletGas {
         assertEq(vault.EXPIRES_AT(), dec30 + 1 days + 23 hours);
     }
 
-    function _claimWrites(uint256 index) private returns (bytes32[] memory writes) {
+    function _claimWrites(TimeLockMerkleDropH06 target, uint256 index, bytes32[] memory proof)
+        private
+        returns (bytes32[] memory writes)
+    {
         vm.record();
-        vault.claim(index, ROOT, _none());
-        (, writes) = vm.accesses(address(vault));
+        target.claim(index, _leaf(4), proof);
+        (, writes) = vm.accesses(address(target));
     }
 
     function _shared(bytes32[] memory a, bytes32[] memory b) private pure returns (uint256 count, bytes32 slot) {
@@ -262,34 +214,72 @@ contract TimeLockMerkleDropH06AdversarialTest is WalletGas {
     }
 
     function test_claimedFlagsArePackedTwoHundredFiftySixToASlot() public {
+        (bytes32 root, bytes32[][] memory proofs) = _tree();
+        TimeLockMerkleDropH06 real = _vaultWithRoot(root);
         vm.warp(UNLOCK);
-        bytes32[] memory low = _claimWrites(0);
-        bytes32[] memory high = _claimWrites(255);
-        bytes32[] memory next = _claimWrites(256);
+        bytes32[] memory low = _claimWrites(real, 0, proofs[4]);
+        bytes32[] memory high = _claimWrites(real, 255, proofs[4]);
+        bytes32[] memory next = _claimWrites(real, 256, proofs[4]);
         (uint256 count, bytes32 word) = _shared(low, high);
         assertEq(count, 1, "indices 0 and 255 share one word");
-        assertEq(uint256(vm.load(address(vault), word)), 1 | (uint256(1) << 255));
+        assertEq(uint256(vm.load(address(real), word)), 1 | (uint256(1) << 255));
         (count,) = _shared(low, next);
         assertEq(count, 0, "index 256 starts another word");
         (count,) = _shared(high, next);
         assertEq(count, 0);
     }
 
+    /// @dev Each pair agrees in everything but one part of the index, so a mask or word number that
+    ///      drops that part makes the first claim consume the second index as well.
+    function test_indicesThatDifferInOnePartOnlyDoNotAlias() public {
+        uint256[2][8] memory pairs = [
+            [uint256(0), 128], // a 7-bit mask
+            [uint256(127), 255],
+            [uint256(3), 3 + 256], // the lowest bit of the word number
+            [uint256(5), 5 + (uint256(1) << 64)], // an index cut to 64, 128, 160 or 255 bits
+            [uint256(5), 5 + (uint256(1) << 128)],
+            [uint256(5), 5 + (uint256(1) << 160)],
+            [uint256(5), 5 + (uint256(1) << 255)],
+            [type(uint256).max, type(uint128).max]
+        ];
+        (bytes32 root, bytes32[][] memory proofs) = _tree();
+        vm.warp(UNLOCK);
+        for (uint256 i; i < pairs.length; ++i) {
+            for (uint256 first; first < 2; ++first) {
+                TimeLockMerkleDropH06 real = _vaultWithRoot(root);
+                (uint256 a, uint256 b) = (pairs[i][first], pairs[i][1 - first]);
+                real.claim(a, _leaf(0), proofs[0]);
+                assertTrue(real.isClaimed(a));
+                _assertUnclaimed(real, b);
+                vm.prank(OWNER);
+                real.claim(b, _leaf(4), proofs[4]);
+                (address who, bytes32 leaf,) = real.claimRecord(a);
+                assertEq(who, address(this));
+                assertEq(leaf, _leaf(0));
+                (who, leaf,) = real.claimRecord(b);
+                assertEq(who, OWNER);
+                assertEq(leaf, _leaf(4));
+            }
+        }
+    }
+
     function test_claimLogHasTheAgreedSignatureAndLayout() public {
+        (bytes32 root, bytes32[][] memory proofs) = _tree();
+        TimeLockMerkleDropH06 real = _vaultWithRoot(root);
         address claimant = makeAddr("claimant");
         vm.warp(UNLOCK + 6);
         vm.recordLogs();
         vm.prank(claimant);
-        vault.claim(type(uint256).max, ROOT, _none());
+        real.claim(type(uint256).max, _leaf(0), proofs[0]);
         Vm.Log[] memory logs = vm.getRecordedLogs();
         assertEq(logs.length, 1);
-        assertEq(logs[0].emitter, address(vault));
+        assertEq(logs[0].emitter, address(real));
         assertEq(logs[0].topics.length, 4);
         assertEq(logs[0].topics[0], keccak256("DropClaimed(uint8,uint256,address,bytes32,uint64)"));
         assertEq(uint256(logs[0].topics[1]), 6);
         assertEq(uint256(logs[0].topics[2]), type(uint256).max);
         assertEq(logs[0].topics[3], bytes32(uint256(uint160(claimant))));
-        assertEq(logs[0].data, abi.encode(ROOT, uint64(UNLOCK + 6)));
+        assertEq(logs[0].data, abi.encode(_leaf(0), uint64(UNLOCK + 6)));
     }
 
     // ------------------------------------------------------------------ surface and malformed calls
@@ -377,24 +367,30 @@ contract TimeLockMerkleDropH06AdversarialTest is WalletGas {
     }
 
     function test_malformedClaimCalldataConsumesNothing() public {
+        (bytes32 root, bytes32[][] memory proofs) = _tree();
+        TimeLockMerkleDropH06 real = _vaultWithRoot(root);
+        bytes32 leaf = _leaf(4);
+        bytes32[] memory proof = proofs[4]; // two elements
         vm.warp(UNLOCK);
-        bytes4 selector = vault.claim.selector;
+        bytes4 selector = real.claim.selector;
+        uint256 at = 0x60;
         bytes[4] memory calls = [
             abi.encodePacked(selector),
-            abi.encodeWithSelector(selector, uint256(6), ROOT), // proof missing
-            abi.encodeWithSelector(selector, uint256(6), ROOT, uint256(0x60), uint256(1)), // one word promised
-            abi.encodeWithSelector(selector, uint256(6), ROOT, uint256(0x60), type(uint256).max) // absurd length
+            abi.encodeWithSelector(selector, uint256(6), leaf), // proof missing
+            abi.encodeWithSelector(selector, uint256(6), leaf, at, uint256(2), proof[0]), // second element missing
+            abi.encodeWithSelector(selector, uint256(6), leaf, at, type(uint256).max, proof[0], proof[1])
         ];
         for (uint256 i; i < calls.length; ++i) {
-            (bool ok,) = address(vault).call(calls[i]);
+            (bool ok, bytes memory reason) = address(real).call(calls[i]);
             assertFalse(ok);
+            assertEq(reason.length, 0, "refused by the decoder, not by a named error");
         }
-        _assertUnclaimed(vault, 6);
+        _assertUnclaimed(real, 6);
         // The same call well formed goes through, so the refusals above are about the encoding.
         (bool good,) =
-            address(vault).call(abi.encodeWithSelector(selector, uint256(6), ROOT, uint256(0x60), uint256(0)));
+            address(real).call(abi.encodeWithSelector(selector, uint256(6), leaf, at, uint256(2), proof[0], proof[1]));
         assertTrue(good);
-        assertTrue(vault.isClaimed(6));
+        assertTrue(real.isClaimed(6));
     }
 
     function test_ownerHasNoClaimPrivilege() public {
@@ -405,6 +401,8 @@ contract TimeLockMerkleDropH06AdversarialTest is WalletGas {
         vm.warp(UNLOCK);
         vm.expectRevert(TimeLockMerkleDropH06.InvalidProof.selector);
         vault.claim(0, bytes32(uint256(1)), _none());
+        vm.expectRevert(TimeLockMerkleDropH06.InvalidProof.selector);
+        vault.claim(0, ROOT, _none());
         vm.warp(EXPIRY);
         vm.expectRevert(TimeLockMerkleDropH06.DropExpired.selector);
         vault.claim(0, ROOT, _none());
@@ -514,10 +512,10 @@ contract TimeLockMerkleDropH06AdversarialTest is WalletGas {
     function test_walletGas_claimAndDonation() public {
         address wallet = makeAddr("wallet");
         vm.warp(UNLOCK);
-        assertSameAtWalletGas(wallet, address(vault), abi.encodeCall(vault.claim, (6, ROOT, _none())));
         (bytes32 root, bytes32[][] memory proofs) = _tree();
         TimeLockMerkleDropH06 real = _vaultWithRoot(root);
         assertSameAtWalletGas(wallet, address(real), abi.encodeCall(real.claim, (0, _leaf(0), proofs[0])));
+        assertSameAtWalletGas(wallet, address(real), abi.encodeCall(real.claim, (6, _leaf(4), proofs[4])));
         vm.deal(wallet, 1 ether);
         assertSameAtWalletGas(wallet, address(vault), 1 ether, "");
     }

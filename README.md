@@ -32,7 +32,7 @@ The separate deployment service launches the single application from its compile
 1. `NotYetUnlocked()` before unlock.
 2. `DropExpired()` at or after expiry.
 3. `AlreadyClaimed()` for a previously consumed index.
-4. `InvalidProof()` if OpenZeppelin `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` is false.
+4. `InvalidProof()` if `proof` is empty, or if OpenZeppelin `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` is false.
 
 Successful claims set one bit in a 256-index bitmap word, persist the record, and emit:
 
@@ -41,11 +41,25 @@ DropClaimed(uint8 indexed dropHour, uint256 indexed index,
             address indexed claimant, bytes32 leaf, uint64 claimedAt)
 ```
 
-`isClaimed(index)` and `claimRecord(index)` remain available permanently. The latter returns `(claimant, leaf, claimedAt)` in that order; an unclaimed record returns default empty values. `isWindowOpen()` uses the exact inclusive/exclusive bounds above. `verifyLeaf` performs verification regardless of time or claim status. `symbol()` and `totalSupply()` are compatibility views only; there are no ERC-20 transfers, approvals, balances, or minting functions.
+`isClaimed(index)` and `claimRecord(index)` remain available permanently. The latter returns `(claimant, leaf, claimedAt)` in that order; an unclaimed record returns default empty values. `isWindowOpen()` uses the exact inclusive/exclusive bounds above. `verifyLeaf` is the raw OpenZeppelin `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` regardless of time or claim status; it is not a claimability check (see the empty-proof rule below). `symbol()` and `totalSupply()` are compatibility views only; there are no ERC-20 transfers, approvals, balances, or minting functions.
 
-**The specified API treats leaves as opaque.** It does not derive a leaf from the caller or index, enforce a leaf schema, limit indices, or enforce uniqueness per leaf or wallet. A proof can be reused for different indices, and another caller can consume an index first and become its recorded claimant. OpenZeppelin also accepts an empty proof when `leaf == MERKLE_ROOT`, so anyone can record the public root at any unused index during the window. These behaviors are explicitly covered in tests. Do not treat this recorder alone as proof of an individual's eligibility, ownership, or reward entitlement. Binding caller/index eligibility would require a different specification and corresponding tree data.
+### Empty proofs are refused: the tree must have at least two leaves
 
-No organizer tree, leaf schema, or nonempty valid production proof was supplied. Success tests use the legitimate root/empty-proof base case without changing the production root or mocking verification. Invalid nonempty proofs, failed-claim rollback, and verification equivalence to OpenZeppelin are also tested. Organizers remain responsible for publishing any intended tree data and interpreting records off chain.
+OpenZeppelin's verifier returns the leaf unchanged for a zero-length proof, so `verify([], MERKLE_ROOT, MERKLE_ROOT)` is true. `MERKLE_ROOT` is a public constant, so accepting that pair would let any address consume any index with no tree data at all. `claim` therefore reverts `InvalidProof()` for every zero-length proof, whatever the leaf. `verifyLeaf(MERKLE_ROOT, [])` still returns `true`, because that view is specified as the unmodified OpenZeppelin call; integrators must not read it as "claimable".
+
+**Assumption the organizer must confirm before the window opens:** the tree behind `MERKLE_ROOT` has at least two leaves, so every genuine proof has at least one element. If the root were a single-leaf tree (the root is itself the only leaf), the only proof of that leaf is the empty one and nothing could ever be claimed on this contract. The root, the dates and this rule are immutable; a wrong root needs a new deployment.
+
+### Leaves are opaque: what the contract does not bind
+
+**The specified API treats leaves as opaque.** `claim(uint256 index, bytes32 leaf, bytes32[] proof)` receives a finished leaf hash. The contract does not derive the leaf from the caller or the index, enforce a leaf schema, limit indices, or enforce uniqueness per leaf or wallet. Consequently:
+
+- A valid `(leaf, proof)` pair can be recorded at any number of unused indices, by any caller who has it.
+- Whoever sends a valid pair first for an index becomes its permanent recorded claimant; calldata copied from a pending transaction works for the copier.
+- An interior node of the tree, submitted as `leaf` with the remaining siblings of a published proof, verifies exactly like a leaf. Without a leaf schema on chain an interior node cannot be told from a leaf; only the root itself (the empty-proof case) can, and that is refused.
+
+These residual behaviors are pinned by tests (`test_suppliedLeafIsNotBoundToCallerOrIndex`, `test_interiorNodeWithShortenedProofIsIndistinguishableFromLeaf`). Do not treat a record alone as proof of an individual's eligibility, ownership, or reward entitlement: consumers of `DropClaimed` should check the recorded `leaf` against the published leaf list and the `claimant` and `index` against what that leaf stands for. Closing these on chain means deriving the leaf inside `claim` (for example from `index` and `msg.sender`), which requires the schema used to build `MERKLE_ROOT`. That schema was not part of the brief and is the requester's decision; it would be a different contract.
+
+No organizer tree, leaf schema, or valid production proof was supplied, so no test can make a successful claim against the production root. Tests run every revert, view and sweep path on the unmodified production build, and run success paths on the same runtime with only the 32-byte `MERKLE_ROOT` literal swapped (`vm.etch`) for the root of a real multi-leaf test tree; one test asserts that swapping the literal back reproduces the production runtime byte for byte. Organizers remain responsible for publishing the intended tree data and interpreting records off chain.
 
 ## Optional ETH and owner responsibilities
 
@@ -65,10 +79,10 @@ FOUNDRY_FUZZ_SEED=0x0e461714d2aea1073286d5e194a25e5cfc05c2f69d96cd02581bc67fe30f
 forge fmt --check
 ```
 
-The test suite has 33 tests, including 11 fuzz tests at 1,024 runs each. It checks exact unlock/expiry boundaries; all claim error precedence; records and event data; arbitrary deployment timestamps; full-range bitmap indices; invalid proofs; ETH deposit and zero-fee behavior; sweep authorization and timing; failed-transfer retry; repeated sweeps; and reentry by the actual authorized owner. Tests use no environment configuration, network, FFI, filesystem cheatcodes, or live accounts.
+The test suite has 40 tests, including 14 fuzz tests at 1,024 runs each. It checks exact unlock/expiry boundaries with valid multi-leaf proofs; all claim error precedence; records and event data; arbitrary deployment timestamps; full-range bitmap indices; rejection of the public root and of every other leaf with an empty proof, on the production root; wrong, tampered, truncated and extended proofs; fuzzed trees of 2 to 32 leaves in which every leaf claims once; ETH deposit and zero-fee behavior; sweep authorization and timing; failed-transfer retry; repeated sweeps; and reentry by the actual authorized owner. Tests use no environment configuration, network, FFI, filesystem cheatcodes, or live accounts.
 
 Foundry build lint warnings cover intentional time comparisons, the bounded timestamp cast, and guarded external ETH calls. The manual review of those paths is recorded in [SECURITY.md](SECURITY.md). These checks do not constitute an independent audit.
 
 ## After launch
 
-There are no setters, initialization calls, or missing operational configuration. The deployment service should publish the confirmed Sepolia address and verified source matching this exact build, and confirm `owner()`, constants, and runtime before announcing it. Organizers should publish their claim instructions and tree data, explain the caller/index limitations above, and monitor `DropClaimed` events during the fixed window. The owner should sweep optional ETH after expiry if desired. Independent adversarial review remains a release responsibility; none is claimed by this deliverable.
+There are no setters, initialization calls, or missing operational configuration. The deployment service should publish the confirmed Sepolia address and verified source matching this exact build, and confirm `owner()`, constants, and runtime before announcing it. Before the window opens, organizers must confirm that the tree behind `MERKLE_ROOT` has at least two leaves (see above) and that a known leaf and proof return `true` from `verifyLeaf` with a non-empty proof. Organizers should publish their claim instructions and tree data, explain the caller/index limitations above, and monitor `DropClaimed` events during the fixed window. The owner should sweep optional ETH after expiry if desired. Independent adversarial review remains a release responsibility; none is claimed by this deliverable.

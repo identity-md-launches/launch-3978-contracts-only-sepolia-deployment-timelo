@@ -7,6 +7,8 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 /// @title Hour 06 — Quarter Turn (90°): The Hex Clock Counts in Base Six
 /// @notice Non-token claim recorder for the cee.wtf Secret Santa (#simsanta) drop.
 /// @dev Leaves are opaque: neither index nor msg.sender is bound into the supplied leaf.
+///      The organizer's tree must have at least two leaves: `claim` refuses a zero-length proof, so the
+///      public root (or a single-leaf tree whose only leaf is the root) can never be claimed.
 contract TimeLockMerkleDropH06 is ReentrancyGuard {
     uint8 public constant DROP_HOUR = 6;
     uint256 public constant UNLOCK_AT = 1_798_671_600;
@@ -67,17 +69,23 @@ contract TimeLockMerkleDropH06 is ReentrancyGuard {
         return (record.claimant, record.leaf, record.claimedAt);
     }
 
+    /// @notice Raw OpenZeppelin `MerkleProof.verify(proof, MERKLE_ROOT, leaf)`.
+    /// @dev Returns true for `(MERKLE_ROOT, [])`, the verifier's zero-length base case. `claim` is
+    ///      stricter and rejects every zero-length proof, so a true result here with an empty proof
+    ///      does not mean the pair is claimable.
     function verifyLeaf(bytes32 leaf, bytes32[] calldata proof) public pure returns (bool) {
         return MerkleProof.verify(proof, MERKLE_ROOT, leaf);
     }
 
     /// @notice Records msg.sender once for the supplied index during the claim window.
     /// @dev No assets are paid out. The same leaf can be recorded at multiple unclaimed indices.
+    ///      A zero-length proof reverts InvalidProof: without that check the public MERKLE_ROOT passed
+    ///      as `leaf` would verify against itself and let anyone consume any index with no tree data.
     function claim(uint256 index, bytes32 leaf, bytes32[] calldata proof) external {
         if (block.timestamp < UNLOCK_AT) revert NotYetUnlocked();
         if (block.timestamp >= EXPIRES_AT) revert DropExpired();
         if (isClaimed(index)) revert AlreadyClaimed();
-        if (!MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
+        if (proof.length == 0 || !MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
 
         _claimedBitmap[index >> 8] |= uint256(1) << (index & 255);
         // The claim window bounds timestamp well below type(uint64).max.
